@@ -12,11 +12,13 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
-from illustrations import HouseScene, DeviceArt, PowerPlot, line
+from forecast import HORIZON_SECONDS, SAMPLE_COUNT, forecast_power
+from illustrations import HouseScene, DeviceArt, PowerPlot, WeatherIcon, line
 
 ACCENTS = ("#ffb44f", "#35d4b2", "#7cafff", "#43c9f9")
 TITLES = ("Đèn RGB", "Quạt điện", "Điều hòa", "Máy bơm")
 SETTINGS = ("Độ sáng", "Tốc độ", "Mức đặt", "Mực nước")
+SETTING_RANGES = ((1, 100), (1, 4), (16, 30))
 SCHOOL_NAME = "Trường Đại học Sư phạm Kỹ thuật TP. Hồ Chí Minh"
 STUDENT_NAME = "Trần Dương Công Vinh"
 STUDENT_ID = "24119216"
@@ -44,6 +46,10 @@ class HomeState:
             return 0
         return (12*self.brightness/100, (12, 25, 40, 56)[self.speed-1],
                 662+(26-self.temp)*27, 90)[i]
+
+    def power_readings(self):
+        powers = tuple(self.power(i) for i in range(len(self.on)))
+        return (sum(powers), *powers)
 
     def switch(self, i, enabled):
         self.on[i] = bool(enabled) and (i != 3 or self.water < 100)
@@ -103,10 +109,65 @@ def chart_icon():
     return QIcon(pixmap)
 
 
+class ForecastCard(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("forecastCard")
+        self.setStyleSheet("""QFrame#forecastCard {
+            background:#201f39; border:1px solid #40395e; border-radius:17px;
+        }""")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(18, 12, 18, 12)
+        row.setSpacing(18)
+        result = QVBoxLayout()
+        result.setSpacing(2)
+        self.title = label("", 14, PowerPlot.FORECAST_COLOR, QFont.DemiBold)
+        self.value = label("", 23, weight=QFont.Bold)
+        self.timing = label("", 13, "#d1c9e9")
+        result.addWidget(self.title)
+        result.addWidget(self.value)
+        result.addWidget(self.timing)
+        row.addLayout(result, 2)
+        divider = QFrame()
+        divider.setFixedSize(1, 58)
+        divider.setStyleSheet("background:#494365;")
+        row.addWidget(divider)
+        details = QVBoxLayout()
+        details.setSpacing(4)
+        self.method = label(f"Hồi quy tuyến tính  ·  {SAMPLE_COUNT} mẫu cách nhau 1 giây",
+                            14, "#ebe5ff", QFont.DemiBold)
+        self.trend = label("", 13, "#d1c9e9")
+        self.warning = label("Có thể sai khi bật, tắt hoặc đổi cài đặt thiết bị.", 13, "#c2bddb")
+        details.addWidget(self.method)
+        details.addWidget(self.trend)
+        details.addWidget(self.warning)
+        row.addLayout(details, 3)
+
+    def display(self, forecast, name, maximum):
+        self.title.setText(f"Dự báo sau {HORIZON_SECONDS} giây  ·  {name}")
+        bounds = f"Giới hạn 0–{watts(maximum)}"
+        if not forecast.points:
+            self.value.setText("Chưa đủ mẫu")
+            self.timing.setText(f"Đã có {forecast.samples}/{SAMPLE_COUNT} mẫu liên tiếp")
+            self.trend.setText(bounds)
+            return
+        target, value = forecast.points[-1]
+        start = time.strftime("%H:%M:%S", time.localtime(target - HORIZON_SECONDS))
+        end = time.strftime("%H:%M:%S", time.localtime(target))
+        self.value.setText(watts(value))
+        self.timing.setText(f"{start}   →   {end}  ·  Giờ hệ thống")
+        rate = f"{forecast.slope:+.2f}".replace(".", ",")
+        self.trend.setText(f"Xu hướng {rate} W/s  ·  {bounds}")
+
+
 class PowerWindow(QDialog):
     """Biểu đồ dùng chung lịch sử của cả bốn thiết bị và tổng công suất."""
     names = ("Tổng công suất", *TITLES)
     colors = ("#8df9dd", *ACCENTS)
+    # Công suất cực đại tính bằng chính mô hình thiết bị ở mức tải cao nhất.
+    limits = HomeState(on=[True]*4, brightness=SETTING_RANGES[0][1],
+                       speed=SETTING_RANGES[1][1], temp=SETTING_RANGES[2][0],
+                       water=0).power_readings()
 
     def __init__(self, parent):
         super().__init__(parent, Qt.Window)
@@ -114,7 +175,7 @@ class PowerWindow(QDialog):
         self.setWindowIcon(chart_icon())
         self.setObjectName("powerWindow")
         self.setStyleSheet("QDialog#powerWindow {background:#0f1524;}")
-        self.resize(840, 500)
+        self.resize(840, 610)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 20)
         layout.setSpacing(12)
@@ -123,7 +184,7 @@ class PowerWindow(QDialog):
         header.addStretch()
         header.addWidget(label("●  Cập nhật mỗi giây", 13, self.colors[0], QFont.DemiBold))
         layout.addLayout(header)
-        self.note = label("Công suất mô phỏng chỉ để minh họa, không phải số đo thực.",
+        self.note = label("Số liệu mô phỏng chỉ để minh họa, không phải số đo thực hay dự báo thực.",
                           14, "#b4c5e0")
         layout.addWidget(self.note)
 
@@ -156,17 +217,27 @@ class PowerWindow(QDialog):
             row.addWidget(button, 1)
         layout.addLayout(row)
         layout.addWidget(self.plot, 1)
+        self.forecast_card = ForecastCard()
+        layout.addWidget(self.forecast_card)
         self.series.button(0).setChecked(True)
         self.series.idClicked.connect(self.select_series)
         self.select_series(0)
 
     def select_series(self, index):
         self.plot.set_series(index, self.names[index], self.colors[index])
+        self.update_forecast()
 
-    def record(self, readings):
+    def update_forecast(self):
+        index = self.plot.index
+        forecast = forecast_power(self.history, index, self.limits[index])
+        self.forecast_card.display(forecast, self.names[index], self.limits[index])
+        self.plot.set_forecast(forecast.points)
+
+    def record(self, readings, now=None):
         # Một điểm mỗi giây theo đồng hồ hệ thống. Thao tác trong cùng
         # giây thay thế điểm cuối để số hiện tại luôn khớp màn hình chính.
-        now = int(time.time())
+        if now is None:
+            now = int(time.time())
         if self.history:
             last, previous = self.history[-1]
             if now == last and readings == previous:
@@ -183,7 +254,7 @@ class PowerWindow(QDialog):
             if self.readouts[i].text() != text:
                 self.readouts[i].setText(text)
                 self.series.button(i).setAccessibleName(f"{self.names[i]} · {text}")
-        self.plot.update()
+        self.update_forecast()
 
 
 class Switch(QPushButton):
@@ -284,6 +355,46 @@ class StudentBanner(QFrame):
         row.addLayout(student)
 
 
+class WeatherCard(QFrame):
+    """Các cảnh thời tiết giả lập luân phiên mỗi phút, độc lập với thiết bị."""
+    scenarios = (
+        ("Ít mây", 28, 72, "partly"),
+        ("Nhiều mây", 27, 79, "cloudy"),
+        ("Mưa nhẹ", 25, 88, "rain"),
+        ("Trời quang", 29, 65, "clear"),
+    )
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("weatherCard")
+        self.setAccessibleName("Thời tiết mô phỏng")
+        self.setFixedSize(294, 59)
+        self.setStyleSheet("""QFrame#weatherCard {
+            background:rgba(20, 29, 66, 215); border:1px solid #53618c; border-radius:16px;
+        }""")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(8)
+        self.icon = WeatherIcon()
+        row.addWidget(self.icon)
+        info = QVBoxLayout()
+        info.setSpacing(0)
+        self.reading = label("", 14, "#f5f8ff", QFont.DemiBold)
+        self.note = label("Mô phỏng  ·  Không phải thời tiết thực", 12, "#c1d3f5")
+        info.addWidget(self.reading)
+        info.addWidget(self.note)
+        row.addLayout(info, 1)
+        self.scenario = None
+
+    def update_at(self, timestamp):
+        index = (timestamp // 60) % len(self.scenarios)
+        if index != self.scenario:
+            self.scenario = index
+            name, temperature, humidity, icon = self.scenarios[index]
+            self.reading.setText(f"{temperature} °C · {name} · Độ ẩm {humidity}%")
+            self.icon.set_condition(icon)
+
+
 class Hero(QWidget):
     def __init__(self,state):
         super().__init__()
@@ -320,9 +431,11 @@ class Hero(QWidget):
         buttons.addStretch()
         ui.addLayout(buttons)
         ui.addStretch(2)
+        self.weather = WeatherCard(self)
 
     def resizeEvent(self,event):
         self.scene.setGeometry(self.rect())
+        self.weather.move(max(307, int(self.width() * .57) - self.weather.width()), 14)
         super().resizeEvent(event)
 
 
@@ -341,7 +454,8 @@ class DeviceCard(QFrame):
         v.setSpacing(5)
 
         row=QHBoxLayout()
-        row.addWidget(label(TITLES[i],19,weight=QFont.Bold),1)
+        self.title = label(TITLES[i], 19, weight=QFont.Bold)
+        row.addWidget(self.title, 1)
         self.switch=Switch(TITLES[i],self.accent)
         self.switch.setObjectName(f"switch{i}")
         row.addWidget(self.switch)
@@ -392,7 +506,7 @@ class DeviceCard(QFrame):
             self.slider=QSlider(Qt.Horizontal)
             self.slider.setObjectName(f"slider{i}")
             self.slider.setAccessibleName(f"{SETTINGS[i]} {TITLES[i]}")
-            lo,hi=((1,100),(1,4),(16,30))[i]
+            lo,hi=SETTING_RANGES[i]
             self.slider.setRange(lo,hi)
             self.slider.setFixedHeight(28)
             self.slider.setStyleSheet(f"""
@@ -414,6 +528,15 @@ class DeviceCard(QFrame):
                  QPushButton:disabled{color:#73849f;}
             """)
             v.addWidget(self.drain)
+
+    def resizeEvent(self, event):
+        # Chừa đủ chỗ cho công tắc khi thu nhỏ cửa sổ.
+        size = 15 if self.width() < 184 else 19
+        font = self.title.font()
+        if font.pixelSize() != size:
+            font.setPixelSize(size)
+            self.title.setFont(font)
+        super().resizeEvent(event)
 
     def set_frame(self, powered):
         tint=(("#38332d","#192235"),("#1c3942","#192235"),
@@ -588,10 +711,11 @@ class SmartHome(QScrollArea):
         self.refresh()
 
     def refresh_power(self):
-        powers = tuple(self.s.power(i) for i in range(len(self.s.on)))
-        total = sum(powers)
-        self.power_window.record((total, *powers))
-        text=f"{sum(self.s.on)}/4 thiết bị đang bật   ·   {watts(total)}"
+        now = int(time.time())
+        self.hero.weather.update_at(now)
+        readings = self.s.power_readings()
+        self.power_window.record(readings, now)
+        text=f"{sum(self.s.on)}/4 thiết bị đang bật   ·   {watts(readings[0])}"
         if self.hero.summary.text()!=text:
             self.hero.summary.setText(text)
 

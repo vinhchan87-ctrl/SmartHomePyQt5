@@ -58,21 +58,73 @@ def star(p, x, y, r, color):
              (x,y+r),(x-r*.25,y+r*.25),(x-r,y),(x-r*.25,y-r*.25)], color)
 
 
+class WeatherIcon(QWidget):
+    """Biểu tượng thời tiết ban đêm cùng tông màu với cảnh nhà."""
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(46, 46)
+        self.condition = "clear"
+
+    def set_condition(self, condition):
+        self.condition = condition
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.condition in ("clear", "partly"):
+            moon = QPainterPath()
+            moon.addEllipse(QRectF(6, 7, 28, 28))
+            shadow = QPainterPath()
+            shadow.addEllipse(QRectF(15, 2, 25, 25))
+            path(p, moon.subtracted(shadow), "#ffdf98")
+            star(p, 31, 11, 4, "#fff0c4")
+            star(p, 38, 20, 2, "#fff0c4")
+        if self.condition != "clear":
+            if self.condition == "partly":
+                p.translate(7, 10)
+                p.scale(.85, .85)
+            elif self.condition == "cloudy":
+                p.translate(0, 4)
+            cloud = QPainterPath()
+            cloud.moveTo(11, 32)
+            cloud.cubicTo(0, 32, 0, 16, 12, 16)
+            cloud.cubicTo(15, 3, 34, 4, 35, 17)
+            cloud.cubicTo(46, 18, 46, 32, 35, 32)
+            cloud.closeSubpath()
+            path(p, cloud, gradient(0, 9, 0, 32, "#f1f6ff", "#89b9fa"))
+            if self.condition == "rain":
+                for x in (15, 24, 33):
+                    line(p, [(x, 36), (x - 3, 41)], "#69dbff", 2.5)
+        p.end()
+
+
 class PowerPlot(QWidget):
     """Vẽ công suất theo thời điểm lấy mẫu, không nội suy dữ liệu trước khi mở ứng dụng."""
     SECONDS = 60
+    FORECAST_COLOR = "#d4b5ff"
 
     def __init__(self, history):
         super().__init__()
         self.history = history
-        self.setMinimumSize(520, 235)
+        self.forecast = ()
+        self.setMinimumSize(520, 196)
 
     def set_series(self, index, name, color):
         self.index = index
         self.name = name
         self.color = color
         self.setAccessibleName(f"Biểu đồ {name} (W) theo giờ hệ thống")
+
+    def set_forecast(self, points):
+        self.forecast = points
         self.update()
+
+    def dashed_line(self, p, points):
+        pen = QPen(QColor(self.FORECAST_COLOR), 2.6, Qt.DashLine, Qt.FlatCap, Qt.RoundJoin)
+        pen.setDashPattern([2.4, 1.6])
+        p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(*xy) for xy in points]))
 
     def paintEvent(self, _ev):
         p = QPainter(self)
@@ -87,16 +139,23 @@ class PowerPlot(QWidget):
         end = self.history[-1][0]
         start = end - self.SECONDS
         peak = max(values[self.index] for _, values in self.history)
+        horizon = 0
+        if self.forecast:
+            horizon = self.forecast[-1][0] - end
+            peak = max(peak, max(value for _, value in self.forecast))
+        # Lịch sử và dự báo dùng cùng tỉ lệ trên cả hai trục.
+        dx = plot.width() / (self.SECONDS + horizon)
         # Bốn khoảng chia đều, làm tròn lên theo tải đang hiển thị.
         unit = 50 if peak > 400 else 5 if peak > 40 else 1
         step = max(1, math.ceil(peak / (4 * unit))) * unit
-        self.draw_axes(p, plot, start, step)
+        dy = plot.height() / (4 * step)
+        self.draw_axes(p, plot, start, step, dx, horizon)
 
         # Thiết bị giữ nguyên công suất giữa hai lần thay đổi trạng thái.
         points = []
         for timestamp, values in self.history:
-            x = plot.left() + (timestamp - start) * plot.width() / self.SECONDS
-            y = plot.bottom() - values[self.index] * plot.height() / (4 * step)
+            x = plot.left() + (timestamp - start) * dx
+            y = plot.bottom() - values[self.index] * dy
             if points:
                 points.append((x, points[-1][1]))
             points.append((x, y))
@@ -105,11 +164,18 @@ class PowerPlot(QWidget):
                             "#05" + self.color[1:])
             poly(p, points + [(x, plot.bottom()), (points[0][0], plot.bottom())], fill)
             line(p, points, self.color, 2.6)
+        if self.forecast:
+            future = [(plot.left() + (t - start) * dx, plot.bottom() - value * dy)
+                      for t, value in self.forecast]
+            self.dashed_line(p, [points[-1], *future])
+            fx, fy = future[-1]
+            poly(p, [(fx, fy - 6), (fx + 6, fy), (fx, fy + 6), (fx - 6, fy)],
+                 self.FORECAST_COLOR)
         ellipse(p, x - 9, y - 9, 18, 18, "#38" + self.color[1:])
         ellipse(p, x - 4.5, y - 4.5, 9, 9, self.color)
         p.end()
 
-    def draw_axes(self, p, plot, start, step):
+    def draw_axes(self, p, plot, start, step, dx, horizon):
         font = QFont("Segoe UI")
         font.setPixelSize(15)
         font.setWeight(QFont.DemiBold)
@@ -120,8 +186,21 @@ class PowerPlot(QWidget):
         font.setWeight(QFont.Normal)
         p.setFont(font)
         p.setPen(QColor("#b4c5e0"))
-        p.drawText(QRectF(0, 12, self.width() - 20, 24), Qt.AlignRight | Qt.AlignVCenter,
-                   f"{self.SECONDS} giây gần nhất")
+        if horizon:
+            x = self.width() - 287
+            line(p, [(x, 24), (x + 26, 24)], self.color, 2.6)
+            p.setPen(QColor("#c1d0e8"))
+            p.drawText(QRectF(x + 34, 12, 105, 24), Qt.AlignVCenter, f"Lịch sử ({self.SECONDS} giây)")
+            self.dashed_line(p, [(x + 142, 24), (x + 170, 24)])
+            rect(p, plot.right() - horizon * dx, plot.top(), horizon * dx, plot.height(), "#21c5a1ff")
+            p.setPen(QColor(self.FORECAST_COLOR))
+            p.drawText(QRectF(x + 178, 12, 106, 24), Qt.AlignVCenter, f"Dự báo (+{horizon} giây)")
+            p.drawText(QRectF(plot.right() - 20, plot.bottom() + 8, 40, 20),
+                       Qt.AlignCenter, f"+{horizon} s")
+        else:
+            p.drawText(QRectF(0, 12, self.width() - 20, 24), Qt.AlignRight | Qt.AlignVCenter,
+                       f"{self.SECONDS} giây gần nhất")
+        p.setPen(QColor("#b4c5e0"))
         p.drawText(QRectF(plot.left(), plot.bottom() + 36, plot.width(), 20),
                    Qt.AlignCenter, "Giờ hệ thống (HH:mm:ss)")
         for i in range(5):
@@ -131,11 +210,13 @@ class PowerPlot(QWidget):
             p.drawText(QRectF(0, y - 10, plot.left() - 12, 20),
                        Qt.AlignRight | Qt.AlignVCenter, str(i * step))
         for seconds in range(0, self.SECONDS + 1, 10):
-            x = plot.left() + seconds * plot.width() / self.SECONDS
-            line(p, [(x, plot.top()), (x, plot.bottom())], "#34455f")
+            x = plot.left() + seconds * dx
+            now = seconds == self.SECONDS
+            line(p, [(x, plot.top()), (x, plot.bottom())], "#8576ab" if now and horizon else "#34455f")
             stamp = time.strftime("%H:%M:%S", time.localtime(start + seconds))
-            p.setPen(QColor(self.color if seconds == self.SECONDS else "#c1d0e8"))
-            p.drawText(QRectF(x - 35, plot.bottom() + 8, 70, 20), Qt.AlignCenter, stamp)
+            p.setPen(QColor(self.color if now else "#c1d0e8"))
+            offset = 10 if now and horizon else 0
+            p.drawText(QRectF(x - 35 - offset, plot.bottom() + 8, 70, 20), Qt.AlignCenter, stamp)
 
 
 _rng = random.Random(16)

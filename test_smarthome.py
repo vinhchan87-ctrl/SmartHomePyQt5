@@ -1,4 +1,5 @@
-"""Kiểm thử nút và trạng thái thông qua ứng dụng Qt."""
+"""Kiểm thử mô hình dự báo và giao diện Smart Home."""
+from datetime import datetime
 import unittest
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
@@ -7,6 +8,44 @@ from PyQt5.QtWidgets import QApplication, QColorDialog
 from unittest.mock import patch
 
 from SmartHome import SmartHome
+from forecast import forecast_power
+
+
+class ForecastTests(unittest.TestCase):
+    def test_regression_learns_from_history_even_with_same_last_value(self):
+        # Hai chuỗi kết thúc ở 122 W nhưng chỉ một chuỗi tăng 2 W mỗi giây.
+        history = [(100 + i, (100 + 2*i, 122)) for i in range(12)]
+        rising = forecast_power(history, 0, 200)
+        flat = forecast_power(history, 1, 200)
+        self.assertAlmostEqual(rising.slope, 2)
+        self.assertEqual(rising.points, tuple((112+i, 124+2*i) for i in range(5)))
+        self.assertEqual(flat.slope, 0)
+        self.assertEqual(flat.points[-1], (116, 122))
+
+    def test_forecast_uses_recent_window_and_clamps_each_point(self):
+        history = [(0, (500, 500))] + [(i+1, (i, 13-i)) for i in range(12)]
+        increasing = forecast_power(history, 0, 13)
+        decreasing = forecast_power(history, 1, 500)
+        self.assertEqual([v for _, v in increasing.points], [12, 13, 13, 13, 13])
+        self.assertEqual([v for _, v in decreasing.points], [1, 0, 0, 0, 0])
+
+    def test_regression_fits_all_samples_after_a_step_change(self):
+        # Sáu mẫu 0 W rồi sáu mẫu 12 W. Hai mẫu cuối bằng nhau nhưng
+        # hệ số góc bình phương tối thiểu trên cả cửa sổ vẫn dương.
+        history = [(i, (0 if i < 6 else 12,)) for i in range(12)]
+        result = forecast_power(history, 0, 100)
+        self.assertAlmostEqual(result.slope, 216 / 143)
+        self.assertAlmostEqual(result.points[-1][1], 6 + 10.5 * 216 / 143)
+
+    def test_missing_or_interrupted_history_has_no_forecast(self):
+        self.assertEqual(forecast_power([], 0, 12).samples, 0)
+        history = [(i, (6,)) for i in range(11)]
+        self.assertFalse(forecast_power(history, 0, 12).points)
+        history.extend([(13, (8,)), (14, (9,))])
+        result = forecast_power(history, 0, 12)
+        self.assertEqual(result.samples, 2)
+        self.assertIsNone(result.slope)
+        self.assertFalse(result.points)
 
 
 class SmartHomeTests(unittest.TestCase):
@@ -194,6 +233,94 @@ class SmartHomeTests(unittest.TestCase):
         self.assertEqual(chart.readouts[0].text(), "0 W")
         self.w.close()
         self.assertFalse(chart.isVisible())
+
+    def test_simulated_weather_changes_without_altering_devices(self):
+        self.click(self.w.motion)
+        weather = self.w.hero.weather
+        self.assertTrue(weather.isVisible())
+        self.assertIn("Không phải thời tiết thực", weather.note.text())
+        before = self.w.s.power_readings()
+        readings = set()
+        with patch("SmartHome.time.time") as clock:
+            for minute in range(4):
+                clock.return_value = 1_800_000_000 + 60 * minute
+                self.w.timer.timeout.emit()
+                text = weather.reading.text()
+                self.assertIn("°C", text)
+                self.assertIn("%", text)
+                readings.add(text)
+                self.assertEqual(self.w.s.power_readings(), before)
+                self.assertFalse(weather.icon.grab().isNull())
+        self.assertEqual(len(readings), 4)
+        self.w.resize(762, 504)
+        self.app.processEvents()
+        self.assertTrue(self.w.hero.rect().contains(weather.geometry()))
+
+    def test_forecast_line_appears_at_threshold_and_clears_after_gap(self):
+        chart = self.w.power_window
+        card = chart.forecast_card
+        plot = chart.plot
+        start = chart.history[-1][0]
+        with patch("SmartHome.time.time", return_value=start) as clock:
+            self.click(self.w.chart_button)
+            self.click(self.w.motion)
+            self.assertIn("dự báo thực", chart.note.text())
+            self.assertIn("Hồi quy tuyến tính", card.method.text())
+            self.assertIn("Có thể sai", card.warning.text())
+            for i in range(11):
+                clock.return_value = start + i
+                self.w.timer.timeout.emit()
+                self.w.timer.timeout.emit()
+            self.assertIn("11/12", card.timing.text())
+            self.assertIn("Chưa đủ mẫu", card.value.text())
+            self.assertFalse(plot.forecast)
+            with patch.object(plot, "dashed_line", wraps=plot.dashed_line) as draw:
+                plot.grab()
+                draw.assert_not_called()
+                clock.return_value += 1
+                self.w.timer.timeout.emit()
+                self.assertEqual(len(plot.forecast), 5)
+                self.assertEqual(plot.forecast[-1], (start + 16, 696.6))
+                self.assertEqual(card.value.text(), "696,6 W")
+                self.assertIn("W/s", card.trend.text())
+                plot.grab()
+                # Nét đứt nối điểm lịch sử cuối với cả năm điểm dự báo.
+                self.assertTrue(any(len(call.args[1]) == 6 for call in draw.call_args_list))
+                draw.reset_mock()
+                clock.return_value += 3
+                self.w.timer.timeout.emit()
+                self.assertIn("1/12", card.timing.text())
+                self.assertEqual(card.value.text(), "Chưa đủ mẫu")
+                self.assertFalse(plot.forecast)
+                plot.grab()
+                draw.assert_not_called()
+
+    def test_forecast_follows_selected_series_and_rolls_over_midnight(self):
+        chart = self.w.power_window
+        card = chart.forecast_card
+        start = int(datetime(2026, 12, 28, 23, 59, 46).timestamp())
+        with patch("SmartHome.time.time", return_value=start) as clock:
+            self.click(self.w.chart_button)
+            for i in range(12):
+                clock.return_value = start + i
+                self.w.cards[0].slider.setValue(20 + 5*i)
+            history = list(chart.history)
+            self.assertEqual(chart.readouts[0].text(), "696 W")
+            self.assertEqual(card.value.text(), "699 W")
+            self.assertIn("23:59:57", card.timing.text())
+            self.assertIn("00:00:02", card.timing.text())
+            self.click(chart.series.button(1))
+            self.assertIn("Đèn RGB", card.title.text())
+            self.assertEqual(card.value.text(), "12 W")
+            self.assertAlmostEqual(chart.plot.forecast[-1][1], 12)
+            self.click(chart.series.button(2))
+            self.assertEqual(card.value.text(), "25 W")
+            self.assertEqual(list(chart.history), history)
+            self.assertEqual(chart.history[-1][0], start + 11)
+            clock.return_value -= 5
+            self.w.timer.timeout.emit()
+            self.assertFalse(chart.plot.forecast)
+            self.assertIn("1/12", card.timing.text())
 
 
 if __name__=="__main__":
