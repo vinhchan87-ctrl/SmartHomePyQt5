@@ -59,20 +59,30 @@ def star(p, x, y, r, color):
 
 
 class WeatherIcon(QWidget):
-    """Biểu tượng thời tiết ban đêm cùng tông màu với cảnh nhà."""
+    """Biểu tượng theo mã thời tiết và trạng thái ngày/đêm từ API."""
     def __init__(self):
         super().__init__()
         self.setFixedSize(46, 46)
         self.condition = "clear"
+        self.is_day = False
 
-    def set_condition(self, condition):
+    def set_condition(self, condition, is_day):
         self.condition = condition
+        self.is_day = is_day
         self.update()
 
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        if self.condition in ("clear", "partly"):
+        if self.condition in ("clear", "partly") and self.is_day:
+            p.save()
+            p.translate(21, 21)
+            for _ in range(8):
+                line(p, [(0, -15), (0, -19)], "#ffcc70", 2.6)
+                p.rotate(45)
+            ellipse(p, -11, -11, 22, 22, gradient(0, -11, 0, 11, "#fff1a9", "#ffaf4e"))
+            p.restore()
+        elif self.condition in ("clear", "partly"):
             moon = QPainterPath()
             moon.addEllipse(QRectF(6, 7, 28, 28))
             shadow = QPainterPath()
@@ -96,6 +106,9 @@ class WeatherIcon(QWidget):
             if self.condition == "rain":
                 for x in (15, 24, 33):
                     line(p, [(x, 36), (x - 3, 41)], "#69dbff", 2.5)
+            elif self.condition == "storm":
+                poly(p, [(22, 25), (16, 36), (23, 36), (20, 45), (32, 31),
+                         (25, 31), (29, 25)], "#ffcf65")
         p.end()
 
 

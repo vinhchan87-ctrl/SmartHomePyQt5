@@ -1,4 +1,4 @@
-"""Ứng dụng Smart Home bằng PyQt5 (mô phỏng cục bộ)."""
+"""Smart Home bằng PyQt5 với thiết bị mô phỏng và thời tiết Open-Meteo."""
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,12 +8,13 @@ import time
 from PyQt5.QtCore import Qt, QRectF, QSize, QTimer, QSignalBlocker
 from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPainterPath, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QColorDialog, QDialog, QFrame, QHBoxLayout,
+    QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout,
     QLabel, QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
 from forecast import HORIZON_SECONDS, SAMPLE_COUNT, forecast_power
 from illustrations import HouseScene, DeviceArt, PowerPlot, WeatherIcon, line
+from weather import CITIES, REFRESH_SECONDS, RETRY_SECONDS, WeatherClient, condition
 
 ACCENTS = ("#ffb44f", "#35d4b2", "#7cafff", "#43c9f9")
 TITLES = ("Đèn RGB", "Quạt điện", "Điều hòa", "Máy bơm")
@@ -355,44 +356,104 @@ class StudentBanner(QFrame):
         row.addLayout(student)
 
 
-class WeatherCard(QFrame):
-    """Các cảnh thời tiết giả lập luân phiên mỗi phút, độc lập với thiết bị."""
-    scenarios = (
-        ("Ít mây", 28, 72, "partly"),
-        ("Nhiều mây", 27, 79, "cloudy"),
-        ("Mưa nhẹ", 25, 88, "rain"),
-        ("Trời quang", 29, 65, "clear"),
-    )
+class CityPicker(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # Kiểu nền tối của Qt có thể ẩn mũi tên mặc định trên Windows.
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        x, y = self.width() - 15, self.height() / 2
+        line(p, [(x - 4, y - 2), (x, y + 2), (x + 4, y - 2)], "#a4e7ff", 1.8)
+        p.end()
 
+
+class WeatherCard(QFrame):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("weatherCard")
-        self.setAccessibleName("Thời tiết mô phỏng")
-        self.setFixedSize(294, 59)
+        self.setAccessibleName("Thời tiết từ Open-Meteo")
+        self.setFixedSize(332, 94)
         self.setStyleSheet("""QFrame#weatherCard {
-            background:rgba(20, 29, 66, 215); border:1px solid #53618c; border-radius:16px;
-        }""")
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 4, 10, 4)
+            background:rgba(20, 29, 66, 238); border:1px solid #53618c; border-radius:16px;
+        }
+        QComboBox, QPushButton {
+            font:600 13px "Segoe UI"; color:#edfbff; background:#273661;
+            border:1px solid #50608b; border-radius:9px; padding:2px 9px;
+        }
+        QComboBox:hover, QPushButton:hover {background:#364a77;}
+        QComboBox:focus, QPushButton:focus {border-color:#8df9dd;}
+        QComboBox::drop-down {border:none; width:21px;}
+        QComboBox QAbstractItemView {
+            color:#f5f8ff; background:#192440; selection-background-color:#365487;
+            selection-color:white; outline:none;
+        }
+        QPushButton:disabled {color:#99aac9;}
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
+        top = QHBoxLayout()
+        self.city = CityPicker()
+        self.city.setAccessibleName("Chọn thành phố xem thời tiết")
+        self.city.setToolTip("Đổi địa điểm thời tiết")
+        self.city.addItems(list(CITIES))
+        self.city.setFixedSize(110, 26)
+        self.city.setCursor(Qt.PointingHandCursor)
+        top.addWidget(self.city)
+        source = label('<a style="color:#a4e7ff" href="https://open-meteo.com/">Open-Meteo</a>', 13)
+        source.setOpenExternalLinks(True)
+        source.setToolTip("Ước tính từ mô hình thời tiết của Open-Meteo")
+        top.addWidget(source, 1, Qt.AlignCenter)
+        self.reload = QPushButton("Làm mới")
+        self.reload.setFixedSize(82, 26)
+        self.reload.setAccessibleName("Tải lại thời tiết")
+        self.reload.setCursor(Qt.PointingHandCursor)
+        top.addWidget(self.reload)
+        layout.addLayout(top)
+        row = QHBoxLayout()
         row.setSpacing(8)
         self.icon = WeatherIcon()
         row.addWidget(self.icon)
         info = QVBoxLayout()
         info.setSpacing(0)
         self.reading = label("", 14, "#f5f8ff", QFont.DemiBold)
-        self.note = label("Mô phỏng  ·  Không phải thời tiết thực", 12, "#c1d3f5")
+        self.note = label("", 12, "#c1d3f5")
         info.addWidget(self.reading)
         info.addWidget(self.note)
         row.addLayout(info, 1)
-        self.scenario = None
+        layout.addLayout(row)
+        self.client = WeatherClient(self)
+        self.client.loading.connect(self.show_loading)
+        self.client.received.connect(self.show_weather)
+        self.client.failed.connect(self.show_error)
+        self.city.currentTextChanged.connect(self.client.fetch)
+        self.reload.clicked.connect(self.refresh)
+        self.icon.hide()
+        self.reading.setText("Chưa tải thời tiết")
 
-    def update_at(self, timestamp):
-        index = (timestamp // 60) % len(self.scenarios)
-        if index != self.scenario:
-            self.scenario = index
-            name, temperature, humidity, icon = self.scenarios[index]
-            self.reading.setText(f"{temperature} °C · {name} · Độ ẩm {humidity}%")
-            self.icon.set_condition(icon)
+    def refresh(self):
+        self.client.fetch(self.city.currentText())
+
+    def show_loading(self):
+        self.reload.setEnabled(False)
+        self.icon.hide()
+        self.reading.setText("Đang tải thời tiết…")
+        self.note.setText(f"Tự cập nhật mỗi {REFRESH_SECONDS // 60} phút")
+
+    def show_error(self, message):
+        self.reload.setEnabled(True)
+        self.icon.hide()
+        self.reading.setText(f'<span style="color:#ffd192">{message}</span>')
+        self.note.setText(f"Bấm Làm mới hoặc chờ tự thử lại sau {RETRY_SECONDS // 60} phút.")
+
+    def show_weather(self, weather):
+        self.reload.setEnabled(True)
+        name, icon = condition(weather.code)
+        self.icon.set_condition(icon, weather.is_day)
+        self.icon.show()
+        temp = f"{weather.temperature:.1f}".replace(".", ",")
+        self.reading.setText(f"{temp} °C · {name} · Độ ẩm {weather.humidity}%")
+        self.note.setText(f"Dữ liệu lúc {weather.time_label()}")
 
 
 class Hero(QWidget):
@@ -435,7 +496,7 @@ class Hero(QWidget):
 
     def resizeEvent(self,event):
         self.scene.setGeometry(self.rect())
-        self.weather.move(max(307, int(self.width() * .57) - self.weather.width()), 14)
+        self.weather.move(max(282, int(self.width() * .58) - self.weather.width()), 14)
         super().resizeEvent(event)
 
 
@@ -601,7 +662,7 @@ class SmartHome(QScrollArea):
         header.setSpacing(10)
         header.addWidget(HomeMark())
         header.addWidget(label("Smart Home",25,weight=QFont.Bold))
-        pill=label("Mô phỏng",14,"#b0c7e2")
+        pill=label("Thiết bị mô phỏng",13,"#b0c7e2")
         pill.setStyleSheet("color:#b0c7e2; background:#192236; border:1px solid #313b52;"
                            "border-radius:12px; padding:4px 9px;")
         header.addWidget(pill)
@@ -612,7 +673,7 @@ class SmartHome(QScrollArea):
         self.chart_button.setIconSize(QSize(18, 18))
         self.chart_button.setCursor(Qt.PointingHandCursor)
         self.chart_button.setFixedHeight(33)
-        self.chart_button.setStyleSheet(BUTTON + "QPushButton{font-size:14px;color:#a4f5e5;}")
+        self.chart_button.setStyleSheet(BUTTON + "QPushButton{font-size:14px;color:#a4f5e5;padding:0px 12px;}")
         self.chart_button.clicked.connect(self.show_power_chart)
         header.addWidget(self.chart_button)
         self.motion=QPushButton("Ⅱ  Giảm chuyển động")
@@ -620,7 +681,7 @@ class SmartHome(QScrollArea):
         self.motion.setCursor(Qt.PointingHandCursor)
         self.motion.setFixedHeight(33)
         self.motion.setStyleSheet(BUTTON+"QPushButton{background:#152034;color:#bbcce5;"
-                                   "font-size:14px;border-color:#313d57;}")
+                                   "font-size:14px;border-color:#313d57;padding:0px 12px;}")
         self.motion.clicked.connect(self.set_motion)
         header.addWidget(self.motion)
         layout.addLayout(header)
@@ -653,6 +714,7 @@ class SmartHome(QScrollArea):
         self.refresh()
         if start_timer:
             self.timer.start()
+            self.hero.weather.refresh()
 
     def show_power_chart(self):
         self.refresh_power()
@@ -664,6 +726,7 @@ class SmartHome(QScrollArea):
         self.power_window.activateWindow()
 
     def closeEvent(self, event):
+        self.hero.weather.client.stop()
         self.power_window.close()
         super().closeEvent(event)
 
@@ -712,7 +775,6 @@ class SmartHome(QScrollArea):
 
     def refresh_power(self):
         now = int(time.time())
-        self.hero.weather.update_at(now)
         readings = self.s.power_readings()
         self.power_window.record(readings, now)
         text=f"{sum(self.s.on)}/4 thiết bị đang bật   ·   {watts(readings[0])}"

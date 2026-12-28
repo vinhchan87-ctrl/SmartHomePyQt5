@@ -234,24 +234,18 @@ class SmartHomeTests(unittest.TestCase):
         self.w.close()
         self.assertFalse(chart.isVisible())
 
-    def test_simulated_weather_changes_without_altering_devices(self):
+    def test_weather_stays_idle_during_local_power_updates(self):
         self.click(self.w.motion)
         weather = self.w.hero.weather
         self.assertTrue(weather.isVisible())
-        self.assertIn("Không phải thời tiết thực", weather.note.text())
-        before = self.w.s.power_readings()
-        readings = set()
-        with patch("SmartHome.time.time") as clock:
-            for minute in range(4):
-                clock.return_value = 1_800_000_000 + 60 * minute
-                self.w.timer.timeout.emit()
-                text = weather.reading.text()
-                self.assertIn("°C", text)
-                self.assertIn("%", text)
-                readings.add(text)
-                self.assertEqual(self.w.s.power_readings(), before)
-                self.assertFalse(weather.icon.grab().isNull())
-        self.assertEqual(len(readings), 4)
+        self.assertIsNone(weather.client.reply)
+        with patch.object(weather.client, "fetch") as fetch:
+            self.w.cards[0].slider.setValue(50)
+            self.click(self.w.hero.actions["sleep"])
+            self.w.timer.timeout.emit()
+            fetch.assert_not_called()
+        self.assertNotIn("°C", weather.reading.text())
+        self.assertEqual(self.w.power_window.readouts[0].text(), "610,4 W")
         self.w.resize(762, 504)
         self.app.processEvents()
         self.assertTrue(self.w.hero.rect().contains(weather.geometry()))
